@@ -188,7 +188,8 @@ class HierarchyTrainerV2(DPPOTrainer):
             for key, value in zip(keys, row):
                 stored[key].append(value)
         rollout = HybridRolloutV2(**{key: torch.stack(value) for key, value in stored.items()})
-        rollout.compute_gae(self.critic(self._critic_observation()))
+        rollout.compute_gae(self.critic(self._critic_observation()),
+                            gae_lambda=self.config["gae_lambda"])
         metrics = {"Rollout/reward_mean": float(rollout.rewards.mean()),
                    "Rollout/categorical_entropy": entropy_d / self.rollout_chunks,
                    "Rollout/crouch_prob_low_target": p_low_sum / max(n_low, 1),

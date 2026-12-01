@@ -67,7 +67,7 @@ def _run_settings(args):
             "discrete_entropy_coef": args.discrete_entropy_coef,
             "continuous_entropy_coef": args.continuous_entropy_coef,
             "save_interval_updates": args.save_interval_updates,
-            "gamma": 1.0, "gae_lambda": 0.95, "value_coef": 0.5,
+            "gamma": 1.0, "gae_lambda": 0.95 ** (args.execution_steps / 10.0), "value_coef": 0.5,
             "max_grad_norm": 1.0}
 
 
@@ -84,8 +84,8 @@ def main(args):
 
     if args.interaction_budget < 1 or args.num_envs < 1 or args.rollout_chunks < 1:
         raise ValueError("Budget, environment count and rollout length must be positive.")
-    if args.execution_steps != 10:
-        raise ValueError("The initial V2 experiment is fixed to 10 low-level steps (5 Hz).")
+    if args.execution_steps not in (4, 10):
+        raise ValueError("V2 supports 4 (12.5 Hz) or 10 (5 Hz) low-level steps.")
     repo = Path(__file__).resolve().parents[2]
     git_args = ["git", "-c", f"safe.directory={repo.as_posix()}", "-C", str(repo)]
     revision = subprocess.run([*git_args, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
