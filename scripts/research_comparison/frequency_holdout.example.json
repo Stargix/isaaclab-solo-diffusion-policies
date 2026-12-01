@@ -1,0 +1,72 @@
+{
+  "inputs": {
+    "reference": "${ARTIFACT_ROOT}/weights/wc_seed42.pt",
+    "walk": "${ARTIFACT_ROOT}/experts/walk_final.pt",
+    "crouch": "${ARTIFACT_ROOT}/experts/crouch_final.pt"
+  },
+  "actors": [
+    {
+      "id": "h42",
+      "family": "hierarchy",
+      "seed": 42,
+      "selection": "fixed_budget_last",
+      "checkpoint": "${HIERARCHY_RUN_ROOT}/v2_fast_seed42/last.pt"
+    },
+    {
+      "id": "wc42",
+      "family": "diffusion",
+      "seed": 42,
+      "selection": "historically_selected",
+      "checkpoint": "${ARTIFACT_ROOT}/weights/wc_seed42.pt"
+    },
+    {
+      "id": "g42",
+      "family": "gaussian_bc",
+      "seed": 42,
+      "selection": "fixed_budget_last",
+      "checkpoint": "${GAUSSIAN_RUN_ROOT}/gaussian_bc_42/last.pt"
+    },
+    {
+      "id": "h43",
+      "family": "hierarchy",
+      "seed": 43,
+      "selection": "fixed_budget_last",
+      "checkpoint": "${HIERARCHY_RUN_ROOT}/v2_fast_seed43/last.pt"
+    },
+    {
+      "id": "wc43",
+      "family": "diffusion",
+      "seed": 43,
+      "selection": "historically_selected",
+      "checkpoint": "${ARTIFACT_ROOT}/weights/wc_seed43.pt"
+    },
+    {
+      "id": "g43",
+      "family": "gaussian_bc",
+      "seed": 43,
+      "selection": "fixed_budget_last",
+      "checkpoint": "${GAUSSIAN_RUN_ROOT}/gaussian_bc_43/last.pt"
+    },
+    {
+      "id": "h44",
+      "family": "hierarchy",
+      "seed": 44,
+      "selection": "fixed_budget_last",
+      "checkpoint": "${HIERARCHY_RUN_ROOT}/v2_fast_seed44/last.pt"
+    },
+    {
+      "id": "wc44",
+      "family": "diffusion",
+      "seed": 44,
+      "selection": "historically_selected",
+      "checkpoint": "${ARTIFACT_ROOT}/weights/wc_seed44.pt"
+    },
+    {
+      "id": "g44",
+      "family": "gaussian_bc",
+      "seed": 44,
+      "selection": "fixed_budget_last",
+      "checkpoint": "${GAUSSIAN_RUN_ROOT}/gaussian_bc_44/last.pt"
+    }
+  ]
+}
