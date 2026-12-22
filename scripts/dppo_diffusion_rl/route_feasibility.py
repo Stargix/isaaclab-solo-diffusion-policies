@@ -226,6 +226,10 @@ def local_support_speed_v2(
         + high_fraction
         * (envelope.strong_turn_speed_cap_mps - envelope.moderate_turn_speed_cap_mps),
     )
+    if envelope.expanded_crouch:
+        # Shared geometry-only envelope. Crouch is not required to slow down
+        # merely because the requested height is low.
+        return upright_cap
     height_fraction = (
         (height - envelope.crouch_height_m)
         / (envelope.walk_height_m - envelope.crouch_height_m)
@@ -247,8 +251,9 @@ def local_support_speed_v2(
         ).squeeze(1)
         height_fraction = 1.0 - low_height_demand
 
-    low_cap = upright_cap if envelope.expanded_crouch else envelope.crouch_speed_cap_mps
-    return low_cap + height_fraction * (upright_cap - low_cap)
+    return envelope.crouch_speed_cap_mps + height_fraction * (
+        upright_cap - envelope.crouch_speed_cap_mps
+    )
 
 
 def maximum_feasible_mean_speed_v2(

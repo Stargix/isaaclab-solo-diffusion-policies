@@ -52,6 +52,22 @@ def test_distance_weighted_cte_rmse_is_time_independent() -> None:
     )
 
 
+def test_expanded_v3_uses_shared_geometry_caps(monkeypatch) -> None:
+    monkeypatch.setenv("PATHDIFF_EXPANDED_SPEED", "1")
+    bank = SupportedHybridV3RouteBank(128, "cpu")
+    ids = torch.arange(128)
+    profile = bank.apply_straight_curriculum(ids)
+    assert torch.unique(profile).numel() == 4
+    torch.testing.assert_close(bank.maximum_feasible_mean_speed, torch.ones(128))
+    bank.reset(ids, stratified=True)
+    cap = bank.maximum_feasible_mean_speed.clone()
+    assert torch.all(cap >= 0.6 - 1e-6)
+    assert torch.any(cap < 0.99)
+    assert torch.all(bank.speed <= cap + 1e-6)
+    bank.height.fill_(bank.CROUCH_HEIGHT_M)
+    torch.testing.assert_close(bank._feasible_mean_speed(ids), cap)
+
+
 def test_v3_stratifies_geometry_profiles_and_transition_contexts() -> None:
     torch.manual_seed(42)
     count = 4096
