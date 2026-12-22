@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=wc_geom
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=50G
+#SBATCH --time=72:00:00
+#SBATCH --gres=gpu:lovelace:1
+
+set -Eeuo pipefail
+arm=${1:?aligned or masked}
+seed=${2:?paired seed}
+dataset=$(realpath "${3:?original WC HDF5}")
+root=$(realpath -m "${4:?output root}")
+stage=${5:-both}
+case "$arm" in aligned|masked|shuffled) ;; *) exit 2;; esac
+case "$seed" in 42|43|44) ;; *) exit 2;; esac
+case "$stage" in both|offline|online) ;; *) exit 2;; esac
+
+set +eu
+source "${HOME}/miniconda3/etc/profile.d/conda.sh"
+conda activate env_isaaclab
+set -eu
+export PYTHONPATH="$PWD:${PYTHONPATH:-}" HDF5_USE_FILE_LOCKING=FALSE
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
+export EGL_VISIBLE_DEVICES=0 PHYSX_GPU_DEVICE=0 OMNI_KIT_GPU_ID=0
+export WANDB_MODE=disabled
+config=scripts/diffusion_policy/train/configs/walk_crouch_hindsight_geom_profile16_a0_faithful_k10.json
+[[ -f "$dataset" ]]
+[[ "$(sha256sum "$dataset" | cut -d' ' -f1)" == 00aea50b71d7ce3fb69c05996f51ae43f6a56623ac8a3314f7b684ae903e3a3f ]]
+[[ "$(sha256sum "$config" | cut -d' ' -f1)" == df066b2a27be2c56c3d59b051ebf6f2f04b6f217ef990758c6967d47fc803a87 ]]
+run="$root/${arm}_${seed}"
+prior="$run/offline/checkpoint_epoch_0050.pt"
+mask=()
+if [[ $arm == masked ]]; then mask+=(--mask_offline_geometry); fi
+if [[ $arm == shuffled ]]; then mask+=(--shuffle_offline_geometry); fi
+mkdir -p "$run"
+
+if [[ $stage != online ]]; then
+  mkdir "$run/offline"
+  {
+    git rev-parse HEAD
+    sha256sum "$dataset" "$config" scripts/diffusion_policy/train/train.py
+    printf 'arm=%s\nseed=%s\njob=%s\n' "$arm" "$seed" "${SLURM_JOB_ID:-local}"
+  } > "$run/offline/provenance.txt"
+  python -m scripts.diffusion_policy.train.train --config "$config" --datasets "$dataset" \
+    --output_dir "$run/offline" --run_name "wc_geom_${arm}_${seed}_a" \
+    --seed "$seed" --split_seed 42 --device cuda "${mask[@]}"
+  sha256sum "$prior" > "$run/offline/phase_a_final.sha256"
+fi
+if [[ $stage == offline ]]; then exit 0; fi
+sha256sum -c "$run/offline/phase_a_final.sha256"
+python - "$prior" "$arm" "$seed" <<'PY'
+import sys
+import torch
+c = torch.load(sys.argv[1], map_location="cpu", weights_only=False)
+if (c["epoch"] != 50 or c["split_manifest"]["seed"] != 42
+    or c["split_manifest"]["mask_offline_geometry"] != (sys.argv[2] == "masked")
+    or bool(c["split_manifest"].get("shuffle_offline_geometry")) != (sys.argv[2] == "shuffled")
+    or c["config"]["optim"]["seed"] != int(sys.argv[3])):
+    raise SystemExit("Wrong Phase A checkpoint")
+PY
+mkdir "$run/online"
+bash isaaclab.sh -p scripts/dppo_diffusion_rl/train.py \
+  --checkpoint "$prior" --require_phase_a_source --output_dir "$run/online" \
+  --run_name "wc_geom_${arm}_${seed}_b" --route_distribution supported_hybrid_v3 \
+  --route_speed_max_mps 1.0 --speed_budget_max_mps 1.5 \
+  --transition_boundary_min_m 0.8 --transition_boundary_max_m 3.2 \
+  --path_reward_weight 2.0 --route_cte_rmse_tolerance_m 0.10 \
+  --profile_height_reward_weight 0.75 --profile_height_mae_tolerance_m 0.04 \
+  --reference_kl_coef 0.0 --num_envs 4096 --iterations 150 --rollout_chunks 32 \
+  --save_interval 10 --seed "$seed" --headless --device cuda:0
+sha256sum "$run/online/"{model_20,model_70,last}.pt > "$run/online/eval_weights.sha256"

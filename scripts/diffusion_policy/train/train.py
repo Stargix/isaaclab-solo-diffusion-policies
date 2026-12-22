@@ -20,11 +20,12 @@ import random
 import sys
 import time
 from copy import deepcopy
+from functools import partial
 from pathlib import Path
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, Dataset, Subset
+from torch.utils.data import DataLoader, Dataset, Subset, default_collate
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -46,6 +47,7 @@ if __package__ in (None, ""):
     from train.conditioning.goal_builder import GOAL_SCHEMA_NAME, REFERENCE_GOAL_SCHEMA_NAME, goal_dimension, goal_schema_name, REFERENCE_GOAL_REPRESENTATIONS
     from train.data.dataset import SpatialHindsightDataset
     from train.data.episode_split import split_episode_indices
+    from train.data.shuffled_geometry import build_split
     from train.runtime.checkpoint import load_training_checkpoint
 else:  # pragma: no cover
     from ..model.ema_model import EMAModel
@@ -66,6 +68,7 @@ else:  # pragma: no cover
     from .conditioning.goal_builder import GOAL_SCHEMA_NAME, REFERENCE_GOAL_SCHEMA_NAME, goal_dimension, goal_schema_name, REFERENCE_GOAL_REPRESENTATIONS
     from .data.dataset import SpatialHindsightDataset
     from .data.episode_split import split_episode_indices
+    from .data.shuffled_geometry import build_split
     from .runtime.checkpoint import load_training_checkpoint
 
 
@@ -86,6 +89,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output_dir", required=True, help="Directory for checkpoints and config.")
     parser.add_argument("--run_name", default="solo12_diffusion_policy", help="Run name for logs.")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--mask_offline_geometry", action="store_true",
+                        help="Phase A control: replace path XY and terminal yaw with their training means.")
+    parser.add_argument("--shuffle_offline_geometry", action="store_true")
+    parser.add_argument("--shuffle_preflight", action="store_true",
+                        help="Validate donor construction and exit before training.")
+    parser.add_argument("--split_seed", type=int, default=None,
+                        help="Keep demonstration split and normalization sampling fixed across initializations.")
     parser.add_argument("--resume", type=str, default=None, help="Resume model/EMA/optimizer/scheduler from a compatible checkpoint.")
     parser.add_argument(
         "--policy_backend",
@@ -453,12 +463,39 @@ def save_checkpoint(
     )
 
 
+def collate_without_geometry(items, *, goal_mean):
+    batch = default_collate(items)
+    # Four [x,y,height] tokens; current height; terminal sin/cos; mean pace.
+    indices = [0, 1, 3, 4, 6, 7, 9, 10, 13, 14]
+    goals = batch["goal_hist"]
+    if goals.shape[-1] != 16:
+        raise ValueError("Expected hindsight_geom_profile16")
+    goals[..., indices] = torch.as_tensor(goal_mean, dtype=goals.dtype)[indices]
+    return batch
+
+
 def main() -> None:
     args = parse_args()
     cfg = make_config(args)
+    if args.shuffle_preflight and not args.shuffle_offline_geometry:
+        raise ValueError("Preflight requires --shuffle_offline_geometry.")
+    if args.shuffle_offline_geometry and (
+        args.mask_offline_geometry or args.resume or args.policy_backend != "diffusion"
+        or cfg.dataset.goal_representation != "hindsight_geom_profile16"
+        or cfg.dataset.waypoint_noise_std_m or len(cfg.dataset.hdf5_paths) != 1
+    ):
+        raise ValueError("Shuffle requires fresh, noise-free profile16 diffusion on one dataset.")
+    if args.mask_offline_geometry and (
+        cfg.dataset.goal_representation != "hindsight_geom_profile16" or args.resume
+    ):
+        raise ValueError("Geometry ablation requires a fresh profile16 offline run.")
     set_seed(cfg.optim.seed)
 
     output_dir = Path(cfg.output_dir)
+    if args.shuffle_offline_geometry and output_dir.exists() and any(
+        entry.name != "provenance.txt" or not entry.is_file() for entry in output_dir.iterdir()
+    ):
+        raise ValueError("Use a fresh output directory for shuffled geometry.")
     output_dir.mkdir(parents=True, exist_ok=True)
     with (output_dir / "config.json").open("w", encoding="utf-8") as f:
         json.dump(cfg.to_dict(), f, indent=2)
@@ -493,13 +530,14 @@ def main() -> None:
         startup_sample_multiplier=cfg.dataset.startup_sample_multiplier,
         symmetry_mode=cfg.dataset.symmetry_mode,
     )
-    episode_split = split_episode_indices(len(dataset.demos), cfg.dataset.val_fraction, cfg.optim.seed)
+    split_seed = cfg.optim.seed if args.split_seed is None else args.split_seed
+    episode_split = split_episode_indices(len(dataset.demos), cfg.dataset.val_fraction, split_seed)
     train_indices = dataset.sample_indices_for_demos(episode_split.train_demo_indices)
     val_indices = dataset.sample_indices_for_demos(episode_split.val_demo_indices)
     normalizer_stats = dataset.build_normalizer_stats(
         episode_split.train_demo_indices,
         max_stats_samples=cfg.dataset.max_stats_samples,
-        seed=cfg.optim.seed,
+        seed=split_seed,
     ).to_dict()
     train_dataset: Dataset = Subset(dataset, train_indices)
     if cfg.dataset.waypoint_noise_std_m > 0.0:
@@ -510,13 +548,24 @@ def main() -> None:
         )
     val_dataset = Subset(dataset, val_indices)
     split_manifest = {
-        "seed": cfg.optim.seed,
+        "seed": split_seed,
+        "mask_offline_geometry": args.mask_offline_geometry,
         "val_fraction": cfg.dataset.val_fraction,
         "train": dataset.manifest_for_demos(episode_split.train_demo_indices),
         "validation": dataset.manifest_for_demos(episode_split.val_demo_indices),
     }
+    if args.shuffle_offline_geometry:
+        train_dataset, train_mapping = build_split(dataset, train_indices, 20261207)
+        val_dataset, val_mapping = build_split(dataset, val_indices, 20261208)
+        split_manifest["shuffle_offline_geometry"] = dict(
+            version=1, seeds=[20261207, 20261208], train=train_mapping, validation=val_mapping)
+        print(json.dumps(split_manifest["shuffle_offline_geometry"], allow_nan=False))
     with (output_dir / "split_manifest.json").open("w", encoding="utf-8") as file:
         json.dump(split_manifest, file, indent=2)
+    if args.shuffle_preflight:
+        return
+    collate_fn = (partial(collate_without_geometry, goal_mean=normalizer_stats["goal_mean"])
+                  if args.mask_offline_geometry else None)
     train_loader = DataLoader(
         train_dataset,
         batch_size=cfg.optim.batch_size,
@@ -524,6 +573,7 @@ def main() -> None:
         num_workers=cfg.optim.num_workers,
         pin_memory=device.type == "cuda",
         drop_last=False,
+        collate_fn=collate_fn,
     )
     val_loader = DataLoader(
         val_dataset,
@@ -531,6 +581,7 @@ def main() -> None:
         shuffle=False,
         num_workers=cfg.optim.num_workers,
         pin_memory=device.type == "cuda",
+        collate_fn=collate_fn,
     )
 
     policy = build_policy(cfg).to(device)

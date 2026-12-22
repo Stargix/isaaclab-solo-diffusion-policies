@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=wc_geom_eval
+#SBATCH --gres=gpu:lovelace:1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=32G
+#SBATCH --time=08:00:00
+set -Eeuo pipefail
+set +eu
+source "${HOME}/miniconda3/etc/profile.d/conda.sh"
+conda activate env_isaaclab
+set -eu
+export EGL_VISIBLE_DEVICES=0 PHYSX_GPU_DEVICE=0 OMNI_KIT_GPU_ID=0
+bank=${1:?frozen holdout directory}
+root=${2:?ablation run root}
+seed=${3:?paired seed}
+out=${4:?new output directory}
+args=()
+case "${5:-paired}" in
+  paired) arms=(aligned masked);;
+  shuffled) arms=(shuffled);;
+  *) exit 2;;
+esac
+for arm in "${arms[@]}"; do
+  run="$root/${arm}_${seed}"
+  sha256sum -c "$run/offline/phase_a_final.sha256"
+  sha256sum -c "$run/online/eval_weights.sha256"
+  args+=(--actor "${arm}prior" "$seed" "$run/offline/checkpoint_epoch_0050.pt"
+         --actor "${arm}iter20" "$seed" "$run/online/model_20.pt"
+         --actor "${arm}iter70" "$seed" "$run/online/model_70.pt"
+         --actor "${arm}last" "$seed" "$run/online/last.pt")
+done
+if [[ ! -f "$out/protocol.json" ]]; then
+  python -m scripts.research_comparison.wc_followup prepare --original "$bank" \
+    --output "$out" --selection learning_curve "${args[@]}"
+fi
+python - "$out/protocol.json" "$seed" "$root" "${arms[@]}" <<'PY'
+import hashlib, json, pathlib, sys
+p = json.load(open(sys.argv[1]))
+expected = {arm + suffix: n for arm in sys.argv[4:] for suffix, n in
+            zip(("prior", "iter20", "iter70", "last"), (0, 11010048, 37224448, 78643200))}
+if ({a["id"]: a["total_physics_steps"] for a in p["actors"]} != expected
+        or any(a["seed"] != int(sys.argv[2]) for a in p["actors"])):
+    raise SystemExit("Unexpected evaluation protocol actors or budgets")
+if sys.argv[4:] == ["shuffled"]:
+    import torch
+    root = pathlib.Path(sys.argv[3]).resolve() / ("shuffled_" + sys.argv[2])
+    prior = root / "offline/checkpoint_epoch_0050.pt"
+    prior_hash = hashlib.sha256(prior.read_bytes()).hexdigest()
+    paths = dict(zip(expected, (prior, *(root / "online" / f for f in
+                                       ("model_20.pt", "model_70.pt", "last.pt")))))
+    for a in p["actors"]:
+        path = paths[a["id"]]
+        if pathlib.Path(a["checkpoint"]).resolve() != path:
+            raise SystemExit("Wrong evaluation checkpoint path")
+        c = torch.load(path, map_location="cpu", weights_only=False)
+        if path == prior:
+            if c["epoch"] != 50 or not c["split_manifest"].get("shuffle_offline_geometry"):
+                raise SystemExit("Wrong shuffled prior")
+        elif (c.get("algorithm") != "dppo" or c.get("source_checkpoint_sha256") != prior_hash
+              or c.get("total_physics_steps") != expected[a["id"]]):
+            raise SystemExit("Wrong DPPO checkpoint linkage or budget")
+PY
+python -m scripts.research_comparison.frequency_holdout run --protocol "$out"
+python -m scripts.research_comparison.analyze_frequency_holdout --protocol "$out"
+python -m scripts.research_comparison.wc_followup summarize \
+  --analysis "$out/frequency_analysis.json" --output "$out/summary.json"
