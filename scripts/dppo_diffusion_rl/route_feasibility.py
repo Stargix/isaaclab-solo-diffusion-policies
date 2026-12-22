@@ -75,6 +75,7 @@ class PhaseASupportEnvelopeV2:
     full_curvature_rad_m: float = 0.8
     turn_support_window_m: float = 0.4
     transition_reserve_m: float = 0.25
+    expanded_crouch: bool = False
 
     def validate(self) -> None:
         if not self.crouch_height_m < self.walk_height_m:
@@ -246,9 +247,8 @@ def local_support_speed_v2(
         ).squeeze(1)
         height_fraction = 1.0 - low_height_demand
 
-    return envelope.crouch_speed_cap_mps + height_fraction * (
-        upright_cap - envelope.crouch_speed_cap_mps
-    )
+    low_cap = upright_cap if envelope.expanded_crouch else envelope.crouch_speed_cap_mps
+    return low_cap + height_fraction * (upright_cap - low_cap)
 
 
 def maximum_feasible_mean_speed_v2(

@@ -438,9 +438,30 @@ class SpatialHindsightDataset(Dataset):
             height_profile_w=demo.desired_base_height,
         )
 
+    def warm_goal_cache(self) -> None:
+        """Precompute one goal token per demonstration state.
+
+        The cache is deterministic for a loaded dataset and config. Call this
+        before DataLoader workers fork so they share the arrays read-only.
+        """
+        cache: list[np.ndarray] = []
+        for demo in self.demos:
+            goals = np.empty((len(demo.actions), self.goal_dim), dtype=np.float32)
+            for state_step in range(len(demo.actions)):
+                goals[state_step] = self._goal_for_state(demo, state_step)
+            cache.append(goals)
+        self._goal_cache = cache
+
     def _goal_history(self, sample: HindsightSample) -> np.ndarray:
         demo = self.demos[sample.demo_idx]
         start = sample.anchor_step - self.history
+        if os.getenv("PATHDIFF_CACHE_GOALS") == "1":
+            cache = getattr(self, "_goal_cache", None)
+            if cache is None:
+                self.warm_goal_cache()
+                cache = self._goal_cache
+            steps = np.maximum(np.arange(start, sample.anchor_step), 0)
+            return cache[sample.demo_idx][steps]
         return np.stack([self._goal_for_state(demo, state_step) for state_step in range(start, sample.anchor_step)])
 
     def goal_for_sample(self, sample_index: int, history_index: int = -1) -> np.ndarray:

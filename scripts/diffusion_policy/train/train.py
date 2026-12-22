@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
 import sys
 import time
@@ -566,6 +567,10 @@ def main() -> None:
         return
     collate_fn = (partial(collate_without_geometry, goal_mean=normalizer_stats["goal_mean"])
                   if args.mask_offline_geometry else None)
+    cache_goals = os.getenv("PATHDIFF_CACHE_GOALS") == "1"
+    if cache_goals:
+        dataset.warm_goal_cache()
+        print("[INFO] warmed deterministic goal cache", flush=True)
     train_loader = DataLoader(
         train_dataset,
         batch_size=cfg.optim.batch_size,
@@ -573,6 +578,7 @@ def main() -> None:
         num_workers=cfg.optim.num_workers,
         pin_memory=device.type == "cuda",
         drop_last=False,
+        persistent_workers=cache_goals and cfg.optim.num_workers > 0,
         collate_fn=collate_fn,
     )
     val_loader = DataLoader(
@@ -581,6 +587,7 @@ def main() -> None:
         shuffle=False,
         num_workers=cfg.optim.num_workers,
         pin_memory=device.type == "cuda",
+        persistent_workers=cache_goals and cfg.optim.num_workers > 0,
         collate_fn=collate_fn,
     )
 

@@ -7,14 +7,18 @@ is never provided to the actor, critic or reward.
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from .hybrid_routes import SupportedHybridRouteBank
 from .route_feasibility import (
     FEASIBILITY_CONTRACT_VERSION,
     PhaseASupportEnvelope,
+    PhaseASupportEnvelopeV2,
     local_turning_demand,
     maximum_feasible_mean_speed,
+    maximum_feasible_mean_speed_v2,
 )
 
 
@@ -31,13 +35,28 @@ class SupportedHybridV3RouteBank(SupportedHybridRouteBank):
 
     def __init__(self, *args, support_envelope: PhaseASupportEnvelope | None = None, **kwargs):
         super().__init__(*args, **kwargs)
-        self.support_envelope = support_envelope or PhaseASupportEnvelope(
-            crouch_height_m=self.CROUCH_HEIGHT_M,
-            walk_height_m=self.WALK_HEIGHT_M,
-            crouch_speed_cap_mps=self.crouch_speed_cap_mps,
-            curved_speed_cap_mps=self.curved_speed_cap_mps,
-            straight_speed_cap_mps=self.fast_speed_cap_mps,
-        )
+        self.expanded_speed = support_envelope is None and os.getenv("PATHDIFF_EXPANDED_SPEED") == "1"
+        if self.expanded_speed:
+            # Straight crouch may request 1.0 m/s. Strong turns stay at 0.6 m/s.
+            # The parent bank keeps its original geometry caps; V3 overwrites
+            # the sampled deadline from this private support model.
+            self.support_envelope = PhaseASupportEnvelopeV2(
+                crouch_height_m=self.CROUCH_HEIGHT_M,
+                walk_height_m=self.WALK_HEIGHT_M,
+                crouch_speed_cap_mps=0.6,
+                strong_turn_speed_cap_mps=0.6,
+                moderate_turn_speed_cap_mps=0.9,
+                straight_speed_cap_mps=1.0,
+                expanded_crouch=True,
+            )
+        else:
+            self.support_envelope = support_envelope or PhaseASupportEnvelope(
+                crouch_height_m=self.CROUCH_HEIGHT_M,
+                walk_height_m=self.WALK_HEIGHT_M,
+                crouch_speed_cap_mps=self.crouch_speed_cap_mps,
+                curved_speed_cap_mps=self.curved_speed_cap_mps,
+                straight_speed_cap_mps=self.fast_speed_cap_mps,
+            )
         self.support_envelope.validate()
         self.transition_context = torch.full(
             (self.num_envs,), self.NO_TRANSITION, dtype=torch.long, device=self.device
@@ -97,12 +116,15 @@ class SupportedHybridV3RouteBank(SupportedHybridRouteBank):
                                             start_height[:, None], end_height[:, None])
         self.transition_boundary[env_ids] = boundary
         self.speed[env_ids] = torch.where(speed_index == 0, 0.25, 0.50)
-        self.maximum_feasible_mean_speed[env_ids] = maximum_feasible_mean_speed(
-            self.yaw[env_ids], self.height[env_ids], self.arc[env_ids],
-            envelope=self.support_envelope,
-        )
+        self.maximum_feasible_mean_speed[env_ids] = self._feasible_mean_speed(env_ids)
         self.height_tracking_weight[env_ids] = 1.0
         return profile
+
+    def _feasible_mean_speed(self, env_ids: torch.Tensor) -> torch.Tensor:
+        yaw, height, arc = self.yaw[env_ids], self.height[env_ids], self.arc[env_ids]
+        if self.expanded_speed:
+            return maximum_feasible_mean_speed_v2(yaw, height, arc, envelope=self.support_envelope)
+        return maximum_feasible_mean_speed(yaw, height, arc, envelope=self.support_envelope)
 
     def curriculum_state_dict(self) -> dict:
         return {
@@ -248,12 +270,7 @@ class SupportedHybridV3RouteBank(SupportedHybridRouteBank):
         )
         self.transition_boundary[env_ids] = boundary
 
-        feasible = maximum_feasible_mean_speed(
-            self.yaw[env_ids],
-            self.height[env_ids],
-            self.arc[env_ids],
-            envelope=self.support_envelope,
-        )
+        feasible = self._feasible_mean_speed(env_ids)
         self.maximum_feasible_mean_speed[env_ids] = feasible
         speed_hi = feasible.clamp(max=float(speed_max)).clamp_min(0.2)
         self.speed[env_ids] = 0.2 + torch.rand(count, device=self.device) * (
