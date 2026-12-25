@@ -633,6 +633,94 @@ class SpatialHindsightDataset(Dataset):
             "actions": actions,
         }
 
+    def _raw_batch(self, sample_indices: np.ndarray) -> tuple[torch.Tensor, ...]:
+        """Build unsymmetric windows for many base samples with array gathers."""
+        batch = len(sample_indices)
+        proprio = np.empty((batch, self.history, PROPRIO_DIM), dtype=np.float32)
+        action_hist = np.zeros((batch, self.history, 12), dtype=np.float32)
+        goals = np.empty((batch, self.history, self.goal_dim), dtype=np.float32)
+        actions = np.zeros((batch, self.prediction_horizon, 12), dtype=np.float32)
+        history_offsets = np.arange(self.history)
+        horizon_offsets = np.arange(self.prediction_horizon)
+        demo_ids = np.fromiter(
+            (self.samples[int(sample_index)].demo_idx for sample_index in sample_indices),
+            dtype=np.int64,
+            count=batch,
+        )
+        anchors = np.fromiter(
+            (self.samples[int(sample_index)].anchor_step for sample_index in sample_indices),
+            dtype=np.int64,
+            count=batch,
+        )
+        cache = self._goal_cache
+        for demo_idx in np.unique(demo_ids):
+            rows = np.flatnonzero(demo_ids == demo_idx)
+            demo = self.demos[int(demo_idx)]
+            demo_anchors = anchors[rows]
+            state_idx = demo_anchors[:, None] - self.history + history_offsets[None, :]
+            if self.include_padded_starts:
+                state_idx = np.maximum(state_idx, 0)
+            proprio[rows] = demo.proprio[state_idx]
+            action_idx = demo_anchors[:, None] - self.history - 1 + history_offsets[None, :]
+            valid_actions = action_idx >= 0
+            gathered_actions = np.zeros((len(rows), self.history, 12), dtype=np.float32)
+            gathered_actions[valid_actions] = demo.actions[action_idx[valid_actions]]
+            action_hist[rows] = gathered_actions
+            goal_steps = np.maximum(demo_anchors[:, None] - self.history + history_offsets[None, :], 0)
+            goals[rows] = cache[int(demo_idx)][goal_steps]
+            target_idx = demo_anchors[:, None] - self.execution_offset + horizon_offsets[None, :]
+            valid_targets = (target_idx >= 0) & (target_idx < len(demo.actions))
+            gathered_targets = np.zeros((len(rows), self.prediction_horizon, 12), dtype=np.float32)
+            gathered_targets[valid_targets] = demo.actions[target_idx[valid_targets]]
+            actions[rows] = gathered_targets
+        return (
+            torch.from_numpy(proprio),
+            torch.from_numpy(action_hist),
+            torch.from_numpy(goals),
+            torch.from_numpy(actions),
+        )
+
+    def __getitems__(self, indices: list[int]) -> list[dict[str, torch.Tensor]]:
+        """Fetch a whole DataLoader batch and apply symmetry in groups.
+
+        Per-sample Python windows and ``apply_symmetry`` dominate cached loading.
+        Grouped gathers keep every returned tensor identical to ``__getitem__``.
+        """
+        if not indices:
+            return []
+        if os.getenv("PATHDIFF_CACHE_GOALS") != "1" or getattr(self, "_goal_cache", None) is None:
+            return [self[int(index)] for index in indices]
+        index_array = np.asarray(indices, dtype=np.int64)
+        sample_indices = index_array // self._symmetry_count
+        symmetry_indices = index_array % self._symmetry_count
+        proprio, action_hist, goals, actions = self._raw_batch(sample_indices)
+        for symmetry_index in range(self._symmetry_count):
+            rows = np.flatnonzero(symmetry_indices == symmetry_index)
+            if rows.size == 0:
+                continue
+            row_index = torch.from_numpy(rows)
+            transformed = apply_symmetry(
+                proprio[row_index],
+                action_hist[row_index],
+                goals[row_index],
+                actions[row_index],
+                index=int(symmetry_index),
+                mode=self.symmetry_mode,
+            )
+            proprio[row_index] = transformed[0]
+            action_hist[row_index] = transformed[1]
+            goals[row_index] = transformed[2]
+            actions[row_index] = transformed[3]
+        return [
+            {
+                "proprio_hist": proprio[row],
+                "action_hist": action_hist[row],
+                "goal_hist": goals[row],
+                "actions": actions[row],
+            }
+            for row in range(len(indices))
+        ]
+
 
 # Backward-compatible import name for scripts while rejecting old checkpoints via schema_version.
 LocomotionHindsightDataset = SpatialHindsightDataset

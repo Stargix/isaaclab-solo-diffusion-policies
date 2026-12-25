@@ -571,24 +571,27 @@ def main() -> None:
     if cache_goals:
         dataset.warm_goal_cache()
         print("[INFO] warmed deterministic goal cache", flush=True)
+    loader_workers = cfg.optim.num_workers
+    loader_kwargs = {
+        "num_workers": loader_workers,
+        "pin_memory": device.type == "cuda",
+        "persistent_workers": cache_goals and loader_workers > 0,
+        "collate_fn": collate_fn,
+    }
+    if loader_workers > 0:
+        loader_kwargs["prefetch_factor"] = 4
     train_loader = DataLoader(
         train_dataset,
         batch_size=cfg.optim.batch_size,
         shuffle=True,
-        num_workers=cfg.optim.num_workers,
-        pin_memory=device.type == "cuda",
         drop_last=False,
-        persistent_workers=cache_goals and cfg.optim.num_workers > 0,
-        collate_fn=collate_fn,
+        **loader_kwargs,
     )
     val_loader = DataLoader(
         val_dataset,
         batch_size=cfg.optim.batch_size,
         shuffle=False,
-        num_workers=cfg.optim.num_workers,
-        pin_memory=device.type == "cuda",
-        persistent_workers=cache_goals and cfg.optim.num_workers > 0,
-        collate_fn=collate_fn,
+        **loader_kwargs,
     )
 
     policy = build_policy(cfg).to(device)

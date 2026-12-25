@@ -54,13 +54,11 @@ def delayed_io_windows(
     else:
         if step < 0 or step >= len(proprio):
             raise IndexError(f"step={step} is outside the demonstration.")
-        proprio_hist = np.empty((history, proprio.shape[-1]), dtype=np.float32)
-        for k in range(history):
-            state_idx = step - history + k
-            proprio_hist[k] = proprio[max(0, state_idx)]
+        state_idx = np.maximum(step - history + np.arange(history), 0)
+        proprio_hist = np.asarray(proprio[state_idx], dtype=np.float32)
     action_hist = np.zeros((history, ACTION_HIST_DIM), dtype=np.float32)
-    for k in range(history):
-        action_idx = step - history + k - 1
-        if action_idx >= 0:
-            action_hist[k] = actions[action_idx]
+    action_idx = step - history - 1 + np.arange(history)
+    valid = action_idx >= 0
+    if np.any(valid):
+        action_hist[valid] = actions[action_idx[valid]]
     return proprio_hist, action_hist
