@@ -10,6 +10,7 @@ from scripts.diffusion_policy.evaluation.metrics import project_trajectory_to_po
 from .analyze_frequency_holdout import condition, sections_for
 from .strict_arrival import crossing
 from .suite import sha
+from .expanded_spatial_audit import adjusted_sections, local_change, settled_start, spatial_summary
 
 
 def transition(progress, height, boundary, targets, dt, sections):
@@ -39,7 +40,7 @@ def transition(progress, height, boundary, targets, dt, sections):
                 end_offset_m=float(np.interp(end, np.arange(len(progress)), progress) - boundary))
 
 
-def score(root):
+def score(root, *, spatial_audit=False):
     protocol = json.loads((root / "protocol.json").read_text())
     rows, seen, geometry = [], set(), {}
     for job in protocol["jobs"]:
@@ -99,6 +100,16 @@ def score(root):
                                  entry_error=entry, endpoint_error=None if terminal is None else terminal / duration - 1,
                                  sections=sections, all_sections=all(x["conforms"] for x in sections),
                                  transition=change))
+                if spatial_audit:
+                    start = settled_start(edges[-1], float(r["route_target_progress_m"]), key[2])
+                    rows[-1].update(
+                        settled_start_m=start,
+                        adjusted_sections=adjusted_sections(progress, height, edges, targets, start),
+                        local_change=local_change(progress, height, edges[1], targets, dt,
+                                                  trace["action_delta_rms"][:n, i],
+                                                  trace["tangent_speed_m_s"][:n, i])
+                        if job["profile"] == "single" and job["pace"] == "checkpoint" else None,
+                    )
     return rows
 
 
@@ -159,8 +170,16 @@ def paired_pace(rows):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("root", type=Path)
-    root = p.parse_args().root
-    rows = score(root)
+    p.add_argument("--spatial-audit", action="store_true",
+                   help="Write separate diagnostics without replacing analysis.json")
+    args = p.parse_args()
+    root = args.root
+    rows = score(root, spatial_audit=args.spatial_audit)
+    if args.spatial_audit:
+        (root / "spatial_audit.json").write_text(json.dumps(
+            dict(attempts=rows, **spatial_summary(rows)), allow_nan=False))
+        print(f"[SPATIAL_AUDIT] {len(rows)} attempts")
+        raise SystemExit(0)
     protocol = json.loads((root / "protocol.json").read_text())
     data = dict(attempts=rows, by_actor=summarize(rows), headline_by_actor=summarize(rows, collapse=True),
                 paired_pace=paired_pace(rows))
