@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=wc_paper
+#SBATCH --output=/home/sflores/i2r/slurm_logs/slurm-%x-%j.out
+#SBATCH --error=/home/sflores/i2r/slurm_logs/slurm-%x-%j.err
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=50G
+#SBATCH --time=72:00:00
+#SBATCH --gres=gpu:lovelace:1
+
+set -Eeuo pipefail
+mode=${1:?main, gaussian, geometry-check, geometry-train or geometry-eval}
+shift
+seeds=("$@")
+if (( ${#seeds[@]} == 0 )); then seeds=(42 43 44); fi
+printf -v seed_tag '_%s' "${seeds[@]}"
+for seed in "${seeds[@]}"; do
+  case "$seed" in 42|43|44) ;; *) exit 2;; esac
+done
+
+export EGL_VISIBLE_DEVICES=0 PHYSX_GPU_DEVICE=0 OMNI_KIT_GPU_ID=0
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
+export PYTHONUNBUFFERED=1 WANDB_MODE=disabled
+export PATHDIFF_EXPANDED_SPEED=1 PATHDIFF_CACHE_GOALS=1
+export TMPDIR=/home/sflores/i2r/tmp
+mkdir -p "$TMPDIR"
+REPO=${WC_PAPER_REPO:-/home/sflores/i2r/isaaclab-expanded-wc-paper}
+ROOT=/home/sflores/i2r/expanded_wc_v2
+RUN="$ROOT/campaign"
+DATA="$ROOT/collect/wc.hdf5"
+CFG=scripts/diffusion_policy/train/configs/walk_crouch_hindsight_geom_profile16_a0_faithful_k10.json
+
+cd "$REPO"
+git merge-base --is-ancestor 49da320cc2ae61441fa618ec965d0aaf621c297f HEAD
+[[ -z "$(git status --porcelain --untracked-files=normal)" ]]
+[[ -x ./isaaclab.sh ]]
+echo "git=$(git rev-parse HEAD) mode=$mode seeds=${seeds[*]}"
+set +eu
+source /etc/profile.d/conda.sh
+conda activate env_isaaclab
+set -eu
+export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
+
+run_bank() {
+  local kind=$1 output=$2
+  if [[ ! -f "$output/protocol.json" ]]; then
+    python -m scripts.research_comparison.expanded_wc prepare "$kind" "$ROOT" "$output" --seeds "${seeds[@]}"
+    local first
+    first=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["jobs"][0]["id"])' "$output/protocol.json")
+    python -m scripts.research_comparison.expanded_wc run "$output" --job "$first"
+  fi
+  python -m scripts.research_comparison.expanded_wc run "$output"
+  python -m scripts.research_comparison.analyze_expanded_wc "$output"
+}
+
+geometry_preflight() {
+  [[ "$(sha256sum "$DATA" | cut -d' ' -f1)" == 2f0de088f9f9209b779ae549b794f1ee9a48d68c60ab67170c7c33c038a0b937 ]]
+  for seed in "${seeds[@]}"; do
+    local aligned="$RUN/path_diff_$seed"
+    for artifact in phase_a/checkpoint_epoch_0050.pt online/model_20.pt online/model_70.pt online/last.pt; do
+      [[ -s "$aligned/$artifact" ]]
+    done
+  done
+  local out="$ROOT/geometry_preflight_v1"
+  if [[ ! -s "$out/PASSED" ]]; then
+    python -m scripts.diffusion_policy.train.train --config "$CFG" --datasets "$DATA" \
+      --output_dir "$out/${SLURM_JOB_ID:-manual}" --epochs 50 --seed 42 --split_seed 42 \
+      --device cuda --num_workers 6 --shuffle_offline_geometry --shuffle_preflight
+    [[ -s "$out/${SLURM_JOB_ID:-manual}/split_manifest.json" ]]
+    git rev-parse HEAD > "$out/PASSED"
+  fi
+  [[ "$(git rev-parse HEAD)" == "$(cat "$out/PASSED")" ]]
+}
+
+case "$mode" in
+  main) run_bank main "$ROOT/expanded_eval_v1" ;;
+  gaussian)
+    prior="$RUN/gaussian_bc/checkpoint_epoch_0050.pt"
+    [[ -s "$prior" ]]
+    for seed in "${seeds[@]}"; do
+      out="$ROOT/gaussian_budget_v1/seed_$seed"
+      if [[ ! -s "$out/last.pt" ]]; then
+        [[ ! -e "$out" ]]
+        bash isaaclab.sh -p scripts/gaussian_chunk_rl/train.py \
+          --checkpoint "$prior" --output_dir "$out" --run_name "expanded_wc_gaussian_300_$seed" \
+          --actor_lr 0.00001 --adaptive_actor_lr --min_actor_lr 0.0000001 \
+          --initial_std 0.04 --clip_ratio 0.2 --target_kl 0.02 \
+          --num_envs 4096 --iterations 300 --rollout_chunks 32 --save_interval 10 \
+          --seed "$seed" --headless --device cuda:0
+        [[ -s "$out/last.pt" ]]
+      fi
+    done
+    run_bank gaussian-dev "$ROOT/gaussian_budget_v1/dev$seed_tag"
+    ;;
+  geometry-check) geometry_preflight ;;
+  geometry-train)
+    geometry_preflight
+    for seed in "${seeds[@]}"; do
+      for arm in masked shuffled; do
+        flag=--mask_offline_geometry
+        if [[ "$arm" == shuffled ]]; then flag=--shuffle_offline_geometry; fi
+        out="$ROOT/geometry_v1/${arm}_$seed"
+        prior="$out/phase_a/checkpoint_epoch_0050.pt"
+        if [[ ! -s "$prior" ]]; then
+          [[ ! -e "$out/phase_a" ]]
+          python -m scripts.diffusion_policy.train.train --config "$CFG" --datasets "$DATA" \
+            --output_dir "$out/phase_a" --epochs 50 --seed "$seed" --split_seed 42 \
+            --device cuda --num_workers 6 "$flag"
+          [[ -s "$prior" ]]
+        fi
+        if [[ ! -s "$out/online/last.pt" ]]; then
+          [[ ! -e "$out/online" ]]
+          bash isaaclab.sh -p scripts/dppo_diffusion_rl/train.py \
+            --checkpoint "$prior" --require_phase_a_source --output_dir "$out/online" \
+            --run_name "expanded_wc_${arm}_$seed" --route_distribution supported_hybrid_v3 \
+            --route_speed_max_mps 1.0 --speed_budget_max_mps 1.5 \
+            --transition_boundary_min_m 0.8 --transition_boundary_max_m 3.2 \
+            --path_reward_weight 2.0 --route_cte_rmse_tolerance_m 0.10 \
+            --profile_height_reward_weight 0.75 --profile_height_mae_tolerance_m 0.04 \
+            --reference_kl_coef 0.0 --num_envs 4096 --iterations 150 --rollout_chunks 32 \
+            --save_interval 10 --seed "$seed" --headless --device cuda:0
+        fi
+        for artifact in model_20 model_70 last; do [[ -s "$out/online/$artifact.pt" ]]; done
+      done
+    done
+    ;;
+  geometry-eval) run_bank geometry "$ROOT/geometry_v1/eval$seed_tag" ;;
+  *) exit 2 ;;
+esac
+echo "[EXPANDED_PAPER_OK] $mode"

@@ -24,18 +24,18 @@ PROFILES = {
 }
 
 
-def jobs_for(actors, inputs, bank, output):
+def jobs_for(actors, inputs, bank, output, *, speeds=SPEEDS, repeats=REPEATS, profiles=PROFILES):
     jobs = []
     for actor in actors:
         for family in BASE:
-            for profile, (count, flags) in PROFILES.items():
+            for profile, (count, flags) in profiles.items():
                 job = f"{actor['id']}_{family}_{profile}"
                 dest = str(output / "outputs" / job)
                 hierarchy = actor["family"] == "hierarchy"
                 args = ["scripts/diffusion_policy/evaluate_policy.py", "--checkpoint",
                         inputs["reference"] if hierarchy else actor["checkpoint"],
-                        "--route_bank", str(bank), "--path_shapes", family, "--speeds", *SPEEDS,
-                        "--repeats", str(REPEATS), "--route_length_m", "4", "--duration_s", "24",
+                        "--route_bank", str(bank), "--path_shapes", family, "--speeds", *speeds,
+                        "--repeats", str(repeats), "--route_length_m", "4", "--duration_s", "24",
                         "--warmup_steps", "25", "--posture_settle_steps", "50",
                         "--profile_transition_margin_m", "0.25", "--record_staging_failures",
                         "--deterministic_resets", "--require_empty_output_dir", "--save_timeseries",
@@ -47,7 +47,7 @@ def jobs_for(actors, inputs, bank, output):
                              "--save_hierarchy_trace"]
                 jobs.append(dict(id=job, group="eval", actor=actor["id"], output=dest,
                                  family=family, profile=profile, args=args,
-                                 expected=REPEATS * len(SPEEDS) * count))
+                                 expected=repeats * len(speeds) * count))
     return jobs
 
 
