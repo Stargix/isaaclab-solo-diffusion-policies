@@ -10,7 +10,7 @@
 #SBATCH --gres=gpu:lovelace:1
 
 set -Eeuo pipefail
-mode=${1:?main, gaussian, geometry-check, geometry-train or geometry-eval}
+mode=${1:?main, gaussian, geometry-check, geometry-train, geometry-eval, command-train or command-eval}
 shift
 seeds=("$@")
 if (( ${#seeds[@]} == 0 )); then seeds=(42 43 44); fi
@@ -94,13 +94,26 @@ case "$mode" in
     run_bank gaussian-dev "$ROOT/gaussian_budget_v1/dev$seed_tag"
     ;;
   geometry-check) geometry_preflight ;;
-  geometry-train)
-    geometry_preflight
+  geometry-train|command-train)
+    if [[ "$mode" == geometry-train ]]; then
+      geometry_preflight
+      arms=(masked shuffled)
+      parent="$ROOT/geometry_v1"
+    else
+      [[ "$seed_tag" == _42 ]]
+      [[ "$(sha256sum "$DATA" | cut -d' ' -f1)" == 2f0de088f9f9209b779ae549b794f1ee9a48d68c60ab67170c7c33c038a0b937 ]]
+      for artifact in phase_a/checkpoint_epoch_0050.pt online/model_20.pt online/model_70.pt online/last.pt; do
+        [[ -s "$RUN/path_diff_42/$artifact" ]]
+      done
+      arms=(command)
+      parent="$ROOT/command_geometry_v1"
+    fi
     for seed in "${seeds[@]}"; do
-      for arm in masked shuffled; do
+      for arm in "${arms[@]}"; do
         flag=--mask_offline_geometry
         if [[ "$arm" == shuffled ]]; then flag=--shuffle_offline_geometry; fi
-        out="$ROOT/geometry_v1/${arm}_$seed"
+        if [[ "$arm" == command ]]; then flag=--command_offline_geometry; fi
+        out="$parent/${arm}_$seed"
         prior="$out/phase_a/checkpoint_epoch_0050.pt"
         if [[ ! -s "$prior" ]]; then
           [[ ! -e "$out/phase_a" ]]
@@ -126,6 +139,10 @@ case "$mode" in
     done
     ;;
   geometry-eval) run_bank geometry "$ROOT/geometry_v1/eval$seed_tag" ;;
+  command-eval)
+    [[ "$seed_tag" == _42 ]]
+    run_bank command-dev "$ROOT/command_geometry_v1/dev$seed_tag"
+    ;;
   *) exit 2 ;;
 esac
 echo "[EXPANDED_PAPER_OK] $mode"

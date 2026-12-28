@@ -82,9 +82,14 @@ def prepare(root, output, mode, seeds, experts=None):
                     raise ValueError(f"Unexpected Gaussian budget: {path}")
                 add(f"gaussian{seed}i{iterations}", "gaussian_bc", seed, path, budget=budget)
     else:
+        controls = ("aligned", "command") if mode == "command-dev" else ("aligned", "masked", "shuffled")
         for seed in seeds:
-            for arm in ("aligned", "masked", "shuffled"):
-                folder = campaign / f"path_diff_{seed}" if arm == "aligned" else root / f"geometry_v1/{arm}_{seed}"
+            for arm in controls:
+                if arm == "aligned":
+                    folder = campaign / f"path_diff_{seed}"
+                else:
+                    parent = "command_geometry_v1" if arm == "command" else "geometry_v1"
+                    folder = root / parent / f"{arm}_{seed}"
                 prior_digest = None
                 for point, filename in POINTS.items():
                     path = (folder / "phase_a/checkpoint_epoch_0050.pt" if filename is None
@@ -96,6 +101,7 @@ def prepare(root, output, mode, seeds, experts=None):
                         if (state["epoch"] != 50 or split["seed"] != 42
                             or bool(split["mask_offline_geometry"]) != (arm == "masked")
                             or bool(split.get("shuffle_offline_geometry")) != (arm == "shuffled")
+                            or bool(split.get("command_offline_geometry")) != (arm == "command")
                             or state["config"]["optim"]["seed"] != seed):
                             raise ValueError(f"Unexpected imitation contract: {path}")
                         prior_digest = sha(path)
@@ -105,7 +111,7 @@ def prepare(root, output, mode, seeds, experts=None):
                     add(f"{arm}{seed}_{point}", "diffusion", seed, path,
                         arm=arm, point=point, budget=budget)
     # Gaussian budget selection must not see the confirmatory routes.
-    development = mode == "gaussian-dev" or (mode == "geometry" and seeds != SEEDS)
+    development = mode in ("gaussian-dev", "command-dev") or (mode == "geometry" and seeds != SEEDS)
     route_seed = 2026122903 if development else 2026122901
     repeats = 8 if development else 16
     routes = list(generate_bank(BASE, routes_per_family=repeats, base_seed=route_seed, split=mode))
@@ -138,7 +144,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
     prep = sub.add_parser("prepare")
-    prep.add_argument("mode", choices=("main", "gaussian-dev", "geometry"))
+    prep.add_argument("mode", choices=("main", "gaussian-dev", "geometry", "command-dev"))
     prep.add_argument("root", type=Path)
     prep.add_argument("output", type=Path)
     prep.add_argument("--seeds", type=int, choices=SEEDS, nargs="+", default=SEEDS)

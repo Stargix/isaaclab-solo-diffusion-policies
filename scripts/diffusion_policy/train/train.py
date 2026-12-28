@@ -93,6 +93,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mask_offline_geometry", action="store_true",
                         help="Phase A control: replace path XY and terminal yaw with their training means.")
     parser.add_argument("--shuffle_offline_geometry", action="store_true")
+    parser.add_argument("--command_offline_geometry", action="store_true")
     parser.add_argument("--shuffle_preflight", action="store_true",
                         help="Validate donor construction and exit before training.")
     parser.add_argument("--split_seed", type=int, default=None,
@@ -514,6 +515,11 @@ def main() -> None:
         f"trajectory={cfg.dataset.prediction_horizon} execute_from={cfg.dataset.execution_offset}"
     )
 
+    if args.command_offline_geometry and (
+        args.mask_offline_geometry or args.shuffle_offline_geometry or args.resume
+        or args.policy_backend != "diffusion"
+    ):
+        raise ValueError("Command geometry requires fresh, unmasked and unshuffled diffusion imitation.")
     device = torch.device(args.device)
     dataset = SpatialHindsightDataset(
         cfg.dataset.hdf5_paths,
@@ -530,6 +536,7 @@ def main() -> None:
         include_padded_starts=cfg.dataset.include_padded_starts,
         startup_sample_multiplier=cfg.dataset.startup_sample_multiplier,
         symmetry_mode=cfg.dataset.symmetry_mode,
+        command_offline_geometry=args.command_offline_geometry,
     )
     split_seed = cfg.optim.seed if args.split_seed is None else args.split_seed
     episode_split = split_episode_indices(len(dataset.demos), cfg.dataset.val_fraction, split_seed)
@@ -551,6 +558,7 @@ def main() -> None:
     split_manifest = {
         "seed": split_seed,
         "mask_offline_geometry": args.mask_offline_geometry,
+        "command_offline_geometry": args.command_offline_geometry,
         "val_fraction": cfg.dataset.val_fraction,
         "train": dataset.manifest_for_demos(episode_split.train_demo_indices),
         "validation": dataset.manifest_for_demos(episode_split.val_demo_indices),

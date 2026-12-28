@@ -13,6 +13,7 @@ import torch
 from torch.utils.data import Dataset
 
 from ..conditioning.geometry import cumulative_xy_lengths
+from ..conditioning.command_path import integrate
 from ..conditioning.goal_builder import WAYPOINT_TIME_OFFSETS_S, build_goal_vector, goal_dimension
 from .normalization import NormalizerStats, build_stats_with_action_range
 from .obs_utils import PROPRIO_DIM, delayed_io_windows, read_proprio_vector
@@ -58,6 +59,7 @@ class DemoSequence:
     guidance_cumulative_xy: np.ndarray | None = None
     terminal_step: int | None = None
     training_anchor_steps: np.ndarray | None = None
+    command_path: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
 
 
 @dataclass(frozen=True)
@@ -226,6 +228,7 @@ class SpatialHindsightDataset(Dataset):
         include_padded_starts: bool = False,
         startup_sample_multiplier: int = 1,
         symmetry_mode: str = "none",
+        command_offline_geometry: bool = False,
     ) -> None:
         if history < 1:
             raise ValueError("history must be >= 1.")
@@ -265,6 +268,9 @@ class SpatialHindsightDataset(Dataset):
         self.waypoint_time_offsets_s = tuple(float(value) for value in waypoint_time_offsets_s)
         self.v_req_clip = v_req_clip
         self.goal_source = goal_source
+        if command_offline_geometry and goal_representation != "hindsight_geom_profile16":
+            raise ValueError("Command geometry requires hindsight_geom_profile16.")
+        self.command_offline_geometry = command_offline_geometry
         self.goal_representation = goal_representation
         self.goal_dim = goal_dimension(goal_representation)
         self.include_padded_starts = bool(include_padded_starts)
@@ -332,6 +338,14 @@ class SpatialHindsightDataset(Dataset):
                 if self.goal_representation == "path_guidance_se2_36":
                     moving = np.flatnonzero(np.linalg.norm(reference_command_b, axis=-1) > 1.0e-4)
                     terminal_step = min(len(reference_command_b) - 1, int(moving[-1]) + 1) if len(moving) else 0
+                command_path = None
+                if self.command_offline_geometry:
+                    commands = obs["command_speed"][:]
+                    if commands.shape != (len(obs["root_pos_w"]), 3) or not np.isfinite(commands).all():
+                        raise ValueError(f"Invalid expert body-frame commands: {demo_name}")
+                    xyz, yaw = integrate(commands[:-1], self.dt)
+                    arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(xyz[:, :2], axis=0), axis=1))]
+                    command_path = (xyz, yaw, arc)
                 self.demos.append(
                     DemoSequence(
                         source_file=resolved,
@@ -343,6 +357,7 @@ class SpatialHindsightDataset(Dataset):
                         cumulative_xy=cumulative_xy_lengths(obs["root_pos_w"][:].astype(np.float32)),
                         skill_idx=demo["skill_idx"][:].astype(np.int16) if "skill_idx" in demo else None,
                         desired_base_height=desired_base_height,
+                        command_path=command_path,
                         reference_pos_w=reference_pos_w,
                         reference_yaw_w=reference_yaw_w,
                         reference_command_b=reference_command_b,
@@ -423,7 +438,7 @@ class SpatialHindsightDataset(Dataset):
                 guidance_cumulative_xy=demo.guidance_cumulative_xy,
                 terminal_idx=demo.terminal_step,
             )
-        return build_goal_vector(
+        goal = build_goal_vector(
             demo.root_pos_w,
             demo.cumulative_xy,
             state_step,
@@ -437,6 +452,20 @@ class SpatialHindsightDataset(Dataset):
             goal_representation=self.goal_representation,
             height_profile_w=demo.desired_base_height,
         )
+        if demo.command_path is not None:
+            xyz, yaw, arc = demo.command_path
+            half_yaw = yaw[state_step] / 2
+            window = slice(state_step, end_step + 1)
+            nominal = build_goal_vector(
+                xyz[window] - xyz[state_step], arc[window] - arc[state_step],
+                0, end_step - state_step, np.zeros(3),
+                np.array([np.cos(half_yaw), 0., 0., np.sin(half_yaw)]),
+                yaws_w=yaw[window], dt=self.dt, v_req_clip=self.v_req_clip,
+                goal_representation=self.goal_representation, height_profile_w=demo.desired_base_height[window],
+            )
+            columns = [0, 1, 3, 4, 6, 7, 9, 10, 13, 14]
+            goal[columns] = nominal[columns]
+        return goal
 
     def warm_goal_cache(self) -> None:
         """Precompute one goal token per demonstration state.
